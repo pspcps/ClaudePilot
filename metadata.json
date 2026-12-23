@@ -1,0 +1,6 @@
+{
+  "name": "ClaudePilot",
+  "description": "Local-first Claude Code Command Center for unified session monitoring, persistent project memory, generated-file tracking, SQLite FTS5 search, and structured context recovery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
