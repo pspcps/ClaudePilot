@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Activity,
   CheckSquare,
   FileCode2,
   FolderKanban,
@@ -13,6 +14,7 @@ import {
   Menu,
   Plus,
   Search,
+  ShieldAlert,
   Webhook,
   X,
 } from 'lucide-react';
@@ -31,6 +33,8 @@ import { ProjectsView } from './components/ProjectsView.tsx';
 import { FilesView } from './components/FilesView.tsx';
 import { ContextBuilderView } from './components/ContextBuilderView.tsx';
 import { FollowupsView } from './components/FollowupsView.tsx';
+import { UsageView } from './components/UsageView.tsx';
+import { HealthView } from './components/HealthView.tsx';
 import { HooksSetupView } from './components/HooksSetupView.tsx';
 import { SessionDrawer } from './components/SessionDrawer.tsx';
 import { SearchModal } from './components/SearchModal.tsx';
@@ -53,6 +57,8 @@ const NAV_ITEMS: Array<{ id: NavView; label: string; icon: typeof LayoutDashboar
   { id: 'files', label: 'Files', icon: FileCode2 },
   { id: 'context', label: 'Context builder', icon: Layers },
   { id: 'followups', label: 'Follow-ups', icon: CheckSquare },
+  { id: 'usage', label: 'Usage', icon: Activity },
+  { id: 'health', label: 'Data health', icon: ShieldAlert },
   { id: 'hooks', label: 'Hooks & setup', icon: Webhook },
 ];
 
@@ -62,6 +68,8 @@ const VIEW_TITLES: Record<NavView, string> = {
   files: 'Files registry',
   context: 'Context builder',
   followups: 'Follow-ups',
+  usage: 'Usage & cost',
+  health: 'Data health',
   hooks: 'Hooks & setup',
 };
 
@@ -75,6 +83,7 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [healthFindingsCount, setHealthFindingsCount] = useState(0);
 
   // Overview filters
   const [statusFilter, setStatusFilter] = useState('all');
@@ -136,6 +145,21 @@ export default function App() {
       active = false;
     };
   }, [refreshKey, pushToast]);
+
+  // Light-weight health check just for the nav badge count — the Data health
+  // view itself fetches full findings independently.
+  useEffect(() => {
+    let active = true;
+    api
+      .getHealthDiagnostics()
+      .then((res) => {
+        if (active) setHealthFindingsCount(res.findings.length);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [refreshKey]);
 
   // Load filtered sessions for Overview
   useEffect(() => {
@@ -291,6 +315,9 @@ export default function App() {
     }
     if (id === 'followups' && counts.open_tasks > 0) {
       return counts.open_tasks;
+    }
+    if (id === 'health' && healthFindingsCount > 0) {
+      return healthFindingsCount;
     }
     return null;
   };
@@ -503,6 +530,12 @@ export default function App() {
               onDataChanged={triggerRefresh}
               onNotify={pushToast}
             />
+          )}
+
+          {view === 'usage' && <UsageView refreshKey={refreshKey} onNotify={pushToast} />}
+
+          {view === 'health' && (
+            <HealthView refreshKey={refreshKey} onDataChanged={triggerRefresh} onNotify={pushToast} />
           )}
 
           {view === 'hooks' && (

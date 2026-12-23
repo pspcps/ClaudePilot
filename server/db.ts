@@ -5,11 +5,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { CLAUDEPILOT_SCHEMA_SQL } from './schema.ts';
 import { SEED_PROJECTS, SEED_SESSIONS } from './seed.ts';
 import { classifyFileType } from './jsonlParser.ts';
+import type { ParsedDelegation, ParsedToolInventory, ParsedUsage, ModelUsageBreakdown, ToolInventoryKind } from './jsonlParser.ts';
 import type {
   ContextBuildResponse,
   DuplicateMatch,
   FileChangeType,
   FileType,
+  HealthDiagnostics,
+  HealthFinding,
   PendingTask,
   ProjectMemory,
   ProjectStatus,
@@ -18,12 +21,15 @@ import type {
   SearchResult,
   SessionCounts,
   SessionDecision,
+  SessionDelegation,
   SessionDetail,
   SessionEvent,
   SessionFile,
   SessionListItem,
   SessionStatus,
   SessionSurface,
+  ToolInventoryItem,
+  UsageSummary,
 } from '../src/types.ts';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -35,6 +41,35 @@ export const db = new DatabaseSync(DB_PATH);
 
 // Apply strict schema matching PRD v1.0 (WAL mode + foreign keys + FTS5)
 db.exec(CLAUDEPILOT_SCHEMA_SQL);
+
+// Additive column migrations — SQLite's ALTER TABLE has no "ADD COLUMN IF NOT EXISTS",
+// so gate each one on the live table_info instead of a versioned migration log.
+function migrateAddColumns(table: string, columns: Record<string, string>): void {
+  const existing = new Set(
+    (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name)
+  );
+  for (const [column, ddl] of Object.entries(columns)) {
+    if (!existing.has(column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+    }
+  }
+}
+
+migrateAddColumns('sessions', {
+  cost_usd: 'REAL',
+  input_tokens: 'INTEGER',
+  output_tokens: 'INTEGER',
+  lines_added: 'INTEGER',
+  lines_removed: 'INTEGER',
+  api_duration_ms: 'INTEGER',
+  git_ahead: 'INTEGER',
+  git_behind: 'INTEGER',
+  git_merged: 'INTEGER',
+  pr_number: 'INTEGER',
+  pr_state: 'TEXT',
+  pr_url: 'TEXT',
+  git_status_checked_at: 'DATETIME',
+});
 
 try {
   fs.chmodSync(DB_PATH, 0o600);
@@ -88,6 +123,91 @@ export function reindexSessionFts(sessionId: string): void {
     filesText,
     session.transcript_text || ''
   );
+}
+
+// --- Model usage / delegation / tool-inventory upserts --------------------
+// Fed by both the full initial read and every incremental append in
+// claudeSync.ts, plus the one-time backfill pass — so each caller only ever
+// hands these a chunk of *new* parser output, never a full re-parse replay.
+
+export function upsertModelUsage(sessionId: string, breakdown: ModelUsageBreakdown[]): void {
+  if (breakdown.length === 0) return;
+  const stmt = db.prepare(
+    `INSERT INTO session_model_usage (session_id, model_name, input_tokens, output_tokens, cost_usd)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(session_id, model_name) DO UPDATE SET
+       input_tokens = excluded.input_tokens,
+       output_tokens = excluded.output_tokens,
+       cost_usd = excluded.cost_usd`
+  );
+  for (const m of breakdown) {
+    stmt.run(sessionId, m.model_name, m.input_tokens, m.output_tokens, m.cost_usd);
+  }
+}
+
+export function upsertDelegations(sessionId: string, delegations: ParsedDelegation[]): void {
+  if (delegations.length === 0) return;
+  const stmt = db.prepare(
+    `INSERT INTO session_delegations
+       (session_id, tool_use_id, subagent_type, description, dispatched_at, duration_ms, subagent_tokens, tool_uses_count)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_id, tool_use_id) DO UPDATE SET
+       duration_ms = COALESCE(excluded.duration_ms, duration_ms),
+       subagent_tokens = COALESCE(excluded.subagent_tokens, subagent_tokens),
+       tool_uses_count = COALESCE(excluded.tool_uses_count, tool_uses_count)`
+  );
+  for (const d of delegations) {
+    stmt.run(
+      sessionId,
+      d.tool_use_id,
+      d.subagent_type,
+      d.description,
+      d.dispatched_at,
+      d.duration_ms,
+      d.subagent_tokens,
+      d.tool_uses_count
+    );
+  }
+}
+
+export function upsertToolInventory(sessionId: string, inventory: ParsedToolInventory): void {
+  const availStmt = db.prepare(
+    `INSERT INTO session_tool_inventory (session_id, kind, name, available, used_count)
+     VALUES (?, ?, ?, 1, 0)
+     ON CONFLICT(session_id, kind, name) DO UPDATE SET available = 1`
+  );
+  for (const [kind, names] of Object.entries(inventory.available) as Array<[ToolInventoryKind, string[]]>) {
+    for (const name of names) {
+      availStmt.run(sessionId, kind, name);
+    }
+  }
+
+  if (inventory.used.length === 0) return;
+
+  const grouped = new Map<string, { kind: ToolInventoryKind; name: string; count: number; first: string; last: string }>();
+  for (const u of inventory.used) {
+    const key = `${u.kind}\u0001${u.name}`;
+    const g = grouped.get(key);
+    if (!g) {
+      grouped.set(key, { kind: u.kind, name: u.name, count: 1, first: u.at, last: u.at });
+    } else {
+      g.count += 1;
+      if (u.at < g.first) g.first = u.at;
+      if (u.at > g.last) g.last = u.at;
+    }
+  }
+
+  const useStmt = db.prepare(
+    `INSERT INTO session_tool_inventory (session_id, kind, name, available, used_count, first_used_at, last_used_at)
+     VALUES (?, ?, ?, 0, ?, ?, ?)
+     ON CONFLICT(session_id, kind, name) DO UPDATE SET
+       used_count = used_count + excluded.used_count,
+       first_used_at = COALESCE(first_used_at, excluded.first_used_at),
+       last_used_at = excluded.last_used_at`
+  );
+  for (const g of grouped.values()) {
+    useStmt.run(sessionId, g.kind, g.name, g.count, g.first, g.last);
+  }
 }
 
 export function seedDatabaseIfEmpty(): void {
@@ -229,6 +349,18 @@ export function getSessionCounts(): SessionCounts {
   return counts;
 }
 
+// Derived outcome, computed at read time rather than stored, so it can't drift
+// from status/open_task_count/recency and never needs a backfill of its own.
+const OUTCOME_CASE_SQL = `
+  CASE
+    WHEN s.status IN ('started', 'working', 'waiting_for_input') THEN 'active'
+    WHEN s.status = 'error' THEN 'error'
+    WHEN (SELECT COUNT(*) FROM pending_tasks t WHERE t.session_id = s.id AND t.is_done = 0) = 0 THEN 'done_clean'
+    WHEN s.last_event_at >= datetime('now', '-7 days') THEN 'done_with_followups'
+    ELSE 'abandoned'
+  END
+`;
+
 export function listSessions(filters: {
   status?: string;
   projectId?: string;
@@ -241,6 +373,9 @@ export function listSessions(filters: {
   if (filters.status && filters.status !== 'all') {
     if (filters.status === 'active') {
       where.push("s.status IN ('started', 'working', 'waiting_for_input')");
+    } else if (filters.status === 'done_with_followups' || filters.status === 'abandoned') {
+      where.push(`${OUTCOME_CASE_SQL} = ?`);
+      params.push(filters.status);
     } else {
       where.push('s.status = ?');
       params.push(filters.status);
@@ -269,22 +404,17 @@ export function listSessions(filters: {
       s.surface, s.title, s.status, s.objective, s.summary,
       s.transcript_path, s.git_branch, s.git_commit, s.git_diff_stat,
       s.error_message, s.last_event_at, s.created_at, s.updated_at,
+      s.cost_usd, s.input_tokens, s.output_tokens, s.lines_added, s.lines_removed, s.api_duration_ms,
+      s.git_ahead, s.git_behind, s.git_merged, s.pr_number, s.pr_state, s.pr_url, s.git_status_checked_at,
       (SELECT COUNT(*) FROM session_decisions d WHERE d.session_id = s.id) as decision_count,
       (SELECT COUNT(*) FROM session_files f WHERE f.session_id = s.id) as file_count,
-      (SELECT COUNT(*) FROM pending_tasks t WHERE t.session_id = s.id AND t.is_done = 0) as open_task_count
+      (SELECT COUNT(*) FROM pending_tasks t WHERE t.session_id = s.id AND t.is_done = 0) as open_task_count,
+      ${OUTCOME_CASE_SQL} as outcome
     FROM sessions s
     LEFT JOIN projects p ON p.id = s.project_id
     ${whereClause}
     ORDER BY
-      CASE s.status
-        WHEN 'error' THEN 0
-        WHEN 'waiting_for_input' THEN 1
-        WHEN 'working' THEN 2
-        WHEN 'started' THEN 3
-        WHEN 'idle_stopped' THEN 4
-        ELSE 5
-      END,
-      s.last_event_at DESC
+      s.updated_at DESC
   `;
 
   const sessions = db.prepare(sql).all(...params) as unknown as SessionListItem[];
@@ -300,9 +430,12 @@ export function getSessionDetail(sessionId: string): SessionDetail | null {
         s.transcript_path, s.transcript_text, s.git_branch, s.git_commit,
         s.git_diff_stat, s.git_diff_preview, s.error_message,
         s.last_event_at, s.created_at, s.updated_at,
+        s.cost_usd, s.input_tokens, s.output_tokens, s.lines_added, s.lines_removed, s.api_duration_ms,
+        s.git_ahead, s.git_behind, s.git_merged, s.pr_number, s.pr_state, s.pr_url, s.git_status_checked_at,
         (SELECT COUNT(*) FROM session_decisions d WHERE d.session_id = s.id) as decision_count,
         (SELECT COUNT(*) FROM session_files f WHERE f.session_id = s.id) as file_count,
-        (SELECT COUNT(*) FROM pending_tasks t WHERE t.session_id = s.id AND t.is_done = 0) as open_task_count
+        (SELECT COUNT(*) FROM pending_tasks t WHERE t.session_id = s.id AND t.is_done = 0) as open_task_count,
+        ${OUTCOME_CASE_SQL} as outcome
       FROM sessions s
       LEFT JOIN projects p ON p.id = s.project_id
       WHERE s.id = ?`
@@ -330,12 +463,28 @@ export function getSessionDetail(sessionId: string): SessionDetail | null {
     .prepare('SELECT id, session_id, event_type, payload_json, created_at FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT 40')
     .all(sessionId) as unknown as SessionEvent[];
 
+  const delegations = db
+    .prepare(
+      `SELECT id, session_id, tool_use_id, subagent_type, description, dispatched_at, duration_ms, subagent_tokens, tool_uses_count
+       FROM session_delegations WHERE session_id = ? ORDER BY dispatched_at ASC`
+    )
+    .all(sessionId) as unknown as SessionDelegation[];
+
+  const toolInventory = db
+    .prepare(
+      `SELECT id, session_id, kind, name, available, used_count, first_used_at, last_used_at
+       FROM session_tool_inventory WHERE session_id = ? ORDER BY kind ASC, used_count DESC, name ASC`
+    )
+    .all(sessionId) as unknown as ToolInventoryItem[];
+
   return {
     ...row,
     decisions,
     files,
     tasks,
     events,
+    delegations,
+    tool_inventory: toolInventory,
     resume_command: `claude --resume ${row.claude_id}`,
   };
 }
@@ -370,6 +519,7 @@ export function createSession(input: {
   transcript_path?: string | null;
   transcript_text?: string;
   git_branch?: string | null;
+  usage?: ParsedUsage;
   files?: Array<{ file_path: string; file_name?: string; file_type?: FileType; change_type?: FileChangeType }>;
   decisions?: Array<{ decision: string; rationale?: string }>;
   tasks?: Array<{ description: string }>;
@@ -390,12 +540,15 @@ export function createSession(input: {
   const id = existingByClaudeId ? existingByClaudeId.id : generateSessionId(projectId);
   const now = new Date().toISOString();
 
+  const u = input.usage;
+
   if (!existingByClaudeId) {
     db.prepare(
       `INSERT INTO sessions (
         id, claude_id, project_id, surface, title, status, objective, summary,
-        transcript_path, transcript_text, git_branch, last_event_at, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        transcript_path, transcript_text, git_branch, last_event_at, created_at, updated_at,
+        cost_usd, input_tokens, output_tokens, lines_added, lines_removed, api_duration_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       claudeId,
@@ -410,7 +563,13 @@ export function createSession(input: {
       input.git_branch ?? null,
       now,
       now,
-      now
+      now,
+      u?.cost_usd ?? null,
+      u?.input_tokens ?? null,
+      u?.output_tokens ?? null,
+      u?.lines_added ?? null,
+      u?.lines_removed ?? null,
+      u?.api_duration_ms ?? null
     );
 
     db.prepare(
@@ -418,9 +577,15 @@ export function createSession(input: {
        VALUES (?, 'SessionStart', ?, ?)`
     ).run(id, JSON.stringify({ surface: input.surface, source: 'manual_or_import' }), now);
   } else {
+    // COALESCE(?, column) so a chunk with no cost-state checkpoint (usage undefined,
+    // bound as NULL) leaves the previously-stored usage values untouched instead of
+    // wiping them — cost-state is a cumulative total, not a per-chunk delta.
     db.prepare(
       `UPDATE sessions
-       SET title = ?, objective = ?, summary = ?, transcript_text = ?, last_event_at = ?, updated_at = ?
+       SET title = ?, objective = ?, summary = ?, transcript_text = ?, last_event_at = ?, updated_at = ?,
+           cost_usd = COALESCE(?, cost_usd), input_tokens = COALESCE(?, input_tokens),
+           output_tokens = COALESCE(?, output_tokens), lines_added = COALESCE(?, lines_added),
+           lines_removed = COALESCE(?, lines_removed), api_duration_ms = COALESCE(?, api_duration_ms)
        WHERE id = ?`
     ).run(
       input.title.trim(),
@@ -429,6 +594,12 @@ export function createSession(input: {
       input.transcript_text ?? '',
       now,
       now,
+      u?.cost_usd ?? null,
+      u?.input_tokens ?? null,
+      u?.output_tokens ?? null,
+      u?.lines_added ?? null,
+      u?.lines_removed ?? null,
+      u?.api_duration_ms ?? null,
       id
     );
   }
@@ -488,7 +659,10 @@ export function listProjects(): ProjectSummary[] {
         (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id AND s.status = 'completed') as completed_count,
         (SELECT COUNT(*) FROM session_files f JOIN sessions s ON s.id = f.session_id WHERE s.project_id = p.id) as file_count,
         (SELECT COUNT(*) FROM session_decisions d JOIN sessions s ON s.id = d.session_id WHERE s.project_id = p.id) as decision_count,
-        (SELECT COUNT(*) FROM pending_tasks t WHERE t.project_id = p.id AND t.is_done = 0) as open_task_count
+        (SELECT COUNT(*) FROM pending_tasks t WHERE t.project_id = p.id AND t.is_done = 0) as open_task_count,
+        (SELECT COALESCE(SUM(s.cost_usd), 0) FROM sessions s WHERE s.project_id = p.id) as total_cost_usd,
+        (SELECT COALESCE(SUM(s.lines_added), 0) FROM sessions s WHERE s.project_id = p.id) as total_lines_added,
+        (SELECT COALESCE(SUM(s.lines_removed), 0) FROM sessions s WHERE s.project_id = p.id) as total_lines_removed
       FROM projects p
       ORDER BY p.updated_at DESC, p.name ASC`
     )
@@ -974,4 +1148,241 @@ export function buildContextPackage(input: {
     pending_task_count: pendingTasks.length,
     duplicates: detectDuplicateTasks(input.task, input.projectId),
   };
+}
+
+// --- Data health diagnostics ------------------------------------------------
+// Same read-only checks performed manually during the LOC-02 incident
+// (duplicate rows, orphaned sessions, empty projects, desynced sync cursors),
+// now reusable instead of ad-hoc scripts.
+
+function findDuplicateRowFindings(
+  table: 'session_files' | 'pending_tasks' | 'session_decisions',
+  groupCols: string[],
+  category: HealthFinding['category'],
+  nounPlural: string
+): HealthFinding[] {
+  // SQLite's COUNT(DISTINCT ...) takes a single expression, not a row-value tuple
+  // (col1, col2) — concatenate with a separator unlikely to appear in the data instead.
+  const groupExpr = groupCols.map((c) => `COALESCE(${c}, '')`).join(" || '\u0001' || ");
+  const rows = db
+    .prepare(
+      `SELECT session_id, COUNT(*) - COUNT(DISTINCT (${groupExpr})) as extra
+       FROM ${table}
+       GROUP BY session_id
+       HAVING extra > 0`
+    )
+    .all() as Array<{ session_id: string; extra: number }>;
+
+  return rows.map((r) => ({
+    category,
+    target_id: r.session_id,
+    label: `${r.session_id}: ${r.extra} duplicate ${nounPlural}`,
+    detail: `${table} has ${r.extra} extra row(s) beyond the distinct set for this session.`,
+    extra_row_count: r.extra,
+  }));
+}
+
+export function getHealthDiagnostics(): HealthDiagnostics {
+  const findings: HealthFinding[] = [
+    ...findDuplicateRowFindings('session_files', ['file_path', 'change_type'], 'duplicate_session_files', 'file records'),
+    ...findDuplicateRowFindings('pending_tasks', ['description'], 'duplicate_pending_tasks', 'follow-up tasks'),
+    ...findDuplicateRowFindings('session_decisions', ['decision'], 'duplicate_session_decisions', 'decisions'),
+  ];
+
+  const sessionsWithTranscripts = db
+    .prepare("SELECT id, title, transcript_path FROM sessions WHERE transcript_path IS NOT NULL AND transcript_path != ''")
+    .all() as Array<{ id: string; title: string; transcript_path: string }>;
+  for (const s of sessionsWithTranscripts) {
+    if (!fs.existsSync(s.transcript_path)) {
+      findings.push({
+        category: 'orphaned_session',
+        target_id: s.id,
+        label: `${s.id}: transcript file missing`,
+        detail: `"${s.title}" references ${s.transcript_path}, which no longer exists on disk.`,
+        extra_row_count: 1,
+      });
+    }
+  }
+
+  const emptyProjects = db
+    .prepare(
+      `SELECT p.id, p.name FROM projects p
+       WHERE (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id) = 0`
+    )
+    .all() as Array<{ id: string; name: string }>;
+  for (const p of emptyProjects) {
+    findings.push({
+      category: 'empty_project',
+      target_id: p.id,
+      label: `${p.name}: no sessions`,
+      detail: `Project "${p.name}" has zero sessions attached.`,
+      extra_row_count: 1,
+    });
+  }
+
+  const cursors = db.prepare('SELECT file_path, byte_offset, session_id FROM sync_state').all() as Array<{
+    file_path: string;
+    byte_offset: number;
+    session_id: string | null;
+  }>;
+  for (const c of cursors) {
+    try {
+      const realSize = fs.statSync(c.file_path).size;
+      if (realSize !== c.byte_offset) {
+        findings.push({
+          category: 'desynced_cursor',
+          target_id: c.file_path,
+          label: `${c.session_id ?? 'unknown session'}: sync cursor desynced`,
+          detail: `Stored byte_offset ${c.byte_offset} does not match real file size ${realSize} — this session will keep fully reprocessing until corrected.`,
+          extra_row_count: 1,
+        });
+      }
+    } catch {
+      // Already reported as orphaned_session when the owning session has a transcript_path;
+      // nothing extra to add here if the file is simply gone.
+    }
+  }
+
+  return {
+    checked_at: new Date().toISOString(),
+    findings,
+    total_extra_rows: findings.reduce((sum, f) => sum + f.extra_row_count, 0),
+  };
+}
+
+function dedupeRows(
+  table: 'session_files' | 'pending_tasks' | 'session_decisions',
+  groupCols: string[],
+  sessionId: string
+): number {
+  const groupExpr = groupCols.join(', ');
+  const before = (db.prepare(`SELECT COUNT(*) as c FROM ${table} WHERE session_id = ?`).get(sessionId) as { c: number }).c;
+  db.prepare(
+    `DELETE FROM ${table}
+     WHERE session_id = ?
+       AND id NOT IN (
+         SELECT MIN(id) FROM ${table} WHERE session_id = ? GROUP BY ${groupExpr}
+       )`
+  ).run(sessionId, sessionId);
+  const after = (db.prepare(`SELECT COUNT(*) as c FROM ${table} WHERE session_id = ?`).get(sessionId) as { c: number }).c;
+  return before - after;
+}
+
+function deleteOrphanedSession(sessionId: string): void {
+  db.prepare('DELETE FROM session_events WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM session_decisions WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM session_files WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM pending_tasks WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM sessions_fts WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM sync_state WHERE session_id = ?').run(sessionId);
+  db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+}
+
+export function cleanupHealthFinding(category: HealthFinding['category'], targetId: string): { ok: boolean; rows_affected: number; message: string } {
+  switch (category) {
+    case 'duplicate_session_files':
+      return { ok: true, rows_affected: dedupeRows('session_files', ['file_path', 'change_type'], targetId), message: 'Deduplicated file records.' };
+    case 'duplicate_pending_tasks':
+      return { ok: true, rows_affected: dedupeRows('pending_tasks', ['description'], targetId), message: 'Deduplicated follow-up tasks.' };
+    case 'duplicate_session_decisions':
+      return { ok: true, rows_affected: dedupeRows('session_decisions', ['decision'], targetId), message: 'Deduplicated decisions.' };
+    case 'orphaned_session': {
+      const exists = db.prepare('SELECT transcript_path FROM sessions WHERE id = ?').get(targetId) as { transcript_path: string | null } | undefined;
+      if (exists?.transcript_path && fs.existsSync(exists.transcript_path)) {
+        return { ok: false, rows_affected: 0, message: 'Transcript file now exists on disk — skipped deletion.' };
+      }
+      deleteOrphanedSession(targetId);
+      return { ok: true, rows_affected: 1, message: 'Deleted orphaned session and its related rows.' };
+    }
+    case 'empty_project': {
+      const count = (db.prepare('SELECT COUNT(*) as c FROM sessions WHERE project_id = ?').get(targetId) as { c: number }).c;
+      if (count > 0) {
+        return { ok: false, rows_affected: 0, message: 'Project now has sessions — skipped deletion.' };
+      }
+      db.prepare('DELETE FROM projects WHERE id = ?').run(targetId);
+      return { ok: true, rows_affected: 1, message: 'Deleted empty project.' };
+    }
+    case 'desynced_cursor': {
+      try {
+        const realSize = fs.statSync(targetId).size;
+        const realMtime = Math.floor(fs.statSync(targetId).mtimeMs);
+        db.prepare('UPDATE sync_state SET byte_offset = ?, mtime_ms = ? WHERE file_path = ?').run(realSize, realMtime, targetId);
+        return { ok: true, rows_affected: 1, message: 'Resynced cursor to the real file size.' };
+      } catch {
+        db.prepare('DELETE FROM sync_state WHERE file_path = ?').run(targetId);
+        return { ok: true, rows_affected: 1, message: 'File no longer exists — removed stale cursor.' };
+      }
+    }
+    default:
+      return { ok: false, rows_affected: 0, message: `Unknown category: ${category}` };
+  }
+}
+
+// --- Usage analytics ---------------------------------------------------------
+
+export function getUsageSummary(): UsageSummary {
+  const totals = db
+    .prepare(
+      `SELECT
+        COALESCE(SUM(cost_usd), 0) as total_cost_usd,
+        COALESCE(SUM(input_tokens), 0) as total_input_tokens,
+        COALESCE(SUM(output_tokens), 0) as total_output_tokens,
+        COALESCE(SUM(lines_added), 0) as total_lines_added,
+        COALESCE(SUM(lines_removed), 0) as total_lines_removed
+      FROM sessions`
+    )
+    .get() as unknown as Omit<UsageSummary, 'by_project' | 'by_day'>;
+
+  const byProject = db
+    .prepare(
+      `SELECT
+        s.project_id, p.name as project_name,
+        COALESCE(SUM(s.cost_usd), 0) as cost_usd,
+        COALESCE(SUM(s.lines_added), 0) as lines_added,
+        COALESCE(SUM(s.lines_removed), 0) as lines_removed,
+        COUNT(*) as session_count
+      FROM sessions s
+      LEFT JOIN projects p ON p.id = s.project_id
+      WHERE s.cost_usd IS NOT NULL
+      GROUP BY s.project_id
+      ORDER BY cost_usd DESC`
+    )
+    .all() as UsageSummary['by_project'];
+
+  const byDay = db
+    .prepare(
+      `SELECT date(updated_at) as day, COALESCE(SUM(cost_usd), 0) as cost_usd
+       FROM sessions
+       WHERE cost_usd IS NOT NULL
+       GROUP BY date(updated_at)
+       ORDER BY day ASC`
+    )
+    .all() as UsageSummary['by_day'];
+
+  const byModel = db
+    .prepare(
+      `SELECT
+        model_name,
+        COALESCE(SUM(input_tokens), 0) as input_tokens,
+        COALESCE(SUM(output_tokens), 0) as output_tokens,
+        COALESCE(SUM(cost_usd), 0) as cost_usd
+      FROM session_model_usage
+      GROUP BY model_name
+      ORDER BY cost_usd DESC`
+    )
+    .all() as UsageSummary['by_model'];
+
+  // Coarse per-session bucketing (session's last-updated hour), not per-message —
+  // message-level timestamps aren't tracked, so this is an activity proxy, not
+  // a precise hourly token/cost histogram.
+  const byHour = db
+    .prepare(
+      `SELECT strftime('%H', updated_at) as hour, COUNT(*) as session_count
+       FROM sessions
+       GROUP BY hour
+       ORDER BY hour ASC`
+    )
+    .all() as UsageSummary['by_hour'];
+
+  return { ...totals, by_project: byProject, by_day: byDay, by_model: byModel, by_hour: byHour };
 }

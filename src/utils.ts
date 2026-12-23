@@ -1,4 +1,11 @@
-import type { FileChangeType, FileType, ProjectStatus, SessionStatus, SessionSurface } from './types.ts';
+import type {
+  FileChangeType,
+  FileType,
+  ProjectStatus,
+  SessionOutcome,
+  SessionStatus,
+  SessionSurface,
+} from './types.ts';
 
 export const STATUS_META: Record<
   SessionStatus,
@@ -45,6 +52,34 @@ export const STATUS_META: Record<
     colorClass: 'text-rose-300',
     bgClass: 'bg-rose-400/10',
     borderClass: 'border-rose-400/25',
+  },
+};
+
+// Derived outcome shown alongside the raw status tag — status alone can't tell
+// "done, nothing left" from "done but has 5 open follow-ups" from "abandoned."
+export const OUTCOME_META: Record<
+  SessionOutcome,
+  { label: string; colorClass: string; bgClass: string; borderClass: string }
+> = {
+  active: { label: 'Active', colorClass: 'text-sky-300', bgClass: 'bg-sky-400/10', borderClass: 'border-sky-400/25' },
+  error: { label: 'Error', colorClass: 'text-rose-300', bgClass: 'bg-rose-400/10', borderClass: 'border-rose-400/25' },
+  done_clean: {
+    label: 'Done',
+    colorClass: 'text-emerald-300',
+    bgClass: 'bg-emerald-400/10',
+    borderClass: 'border-emerald-400/25',
+  },
+  done_with_followups: {
+    label: 'Needs follow-up',
+    colorClass: 'text-amber-300',
+    bgClass: 'bg-amber-400/10',
+    borderClass: 'border-amber-400/25',
+  },
+  abandoned: {
+    label: 'Abandoned',
+    colorClass: 'text-slate-400',
+    bgClass: 'bg-slate-500/15',
+    borderClass: 'border-slate-400/25',
   },
 };
 
@@ -140,4 +175,27 @@ export function downloadMarkdown(filename: string, content: string): void {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+export function formatCost(usd: number | null | undefined): string {
+  if (usd === null || usd === undefined) return '—';
+  if (usd === 0) return '$0.00';
+  return usd < 0.01 ? '<$0.01' : `$${usd.toFixed(2)}`;
+}
+
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || ms <= 0) return '—';
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m`;
+  return `${totalSeconds}s`;
+}
+
+export function formatTokens(count: number | null | undefined): string {
+  if (!count) return '—';
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1)}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1)}k`;
+  return String(count);
 }

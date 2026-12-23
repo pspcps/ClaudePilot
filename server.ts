@@ -6,14 +6,17 @@ import express, { type Request, type Response } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
   buildContextPackage,
+  cleanupHealthFinding,
   clearAllData,
   createProject,
   createSession,
   db,
   detectDuplicateTasks,
+  getHealthDiagnostics,
   getProjectMemory,
   getSessionCounts,
   getSessionDetail,
+  getUsageSummary,
   listFiles,
   listProjects,
   listSessions,
@@ -21,13 +24,18 @@ import {
   reindexSessionFts,
   resetDemoData,
   searchFts,
+  upsertDelegations,
+  upsertModelUsage,
+  upsertToolInventory,
 } from './server/db.ts';
 import { ClaudeLocalSync } from './server/claudeSync.ts';
+import { refreshGitStatus } from './server/gitStatus.ts';
 import { parseJsonlTranscript } from './server/jsonlParser.ts';
 import { CLAUDEPILOT_SCHEMA_SQL } from './server/schema.ts';
 import type {
   FileChangeType,
   FileType,
+  HealthCategory,
   HookEventResponse,
   HookEventType,
   ProjectStatus,
@@ -277,6 +285,16 @@ async function startServer() {
       claude_id: existing.claude_id,
       command: existing.resume_command,
     });
+  });
+
+  app.post('/api/sessions/:id/git-status/refresh', (req, res) => {
+    const existing = getSessionDetail(req.params.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Session not found.' });
+      return;
+    }
+    refreshGitStatus(existing.id);
+    res.json(getSessionDetail(existing.id));
   });
 
   // --- Decisions ---
@@ -794,11 +812,87 @@ async function startServer() {
     res.json({ ok: true, counts: getSessionCounts() });
   });
 
+  app.post('/api/admin/backfill-usage', (req, res) => {
+    // force=1 reprocesses every session with a transcript on disk (picks up
+    // delegations/model-usage/tool-inventory for sessions a prior run already
+    // cost-backfilled); default stays cheap and only targets cost_usd IS NULL.
+    const force = req.query.force === '1' || req.body?.force === true;
+    const rows = db
+      .prepare(
+        force
+          ? "SELECT id, transcript_path FROM sessions WHERE transcript_path IS NOT NULL AND transcript_path != ''"
+          : "SELECT id, transcript_path FROM sessions WHERE transcript_path IS NOT NULL AND transcript_path != '' AND cost_usd IS NULL"
+      )
+      .all() as Array<{ id: string; transcript_path: string }>;
+
+    let updated = 0;
+    let skippedMissing = 0;
+    let skippedNoUsage = 0;
+    for (const row of rows) {
+      let raw: string;
+      try {
+        raw = fs.readFileSync(row.transcript_path, 'utf8');
+      } catch {
+        skippedMissing += 1;
+        continue;
+      }
+      const parsed = parseJsonlTranscript(raw);
+      upsertModelUsage(row.id, parsed.modelBreakdown);
+      upsertDelegations(row.id, parsed.delegations);
+      upsertToolInventory(row.id, parsed.toolInventory);
+      if (!parsed.usage) {
+        skippedNoUsage += 1;
+        continue;
+      }
+      db.prepare(
+        `UPDATE sessions
+         SET cost_usd = ?, input_tokens = ?, output_tokens = ?, lines_added = ?, lines_removed = ?, api_duration_ms = ?
+         WHERE id = ?`
+      ).run(
+        parsed.usage.cost_usd,
+        parsed.usage.input_tokens,
+        parsed.usage.output_tokens,
+        parsed.usage.lines_added,
+        parsed.usage.lines_removed,
+        parsed.usage.api_duration_ms,
+        row.id
+      );
+      updated += 1;
+    }
+
+    broadcastEvent('session_updated', { counts: getSessionCounts() });
+    res.json({ ok: true, total_candidates: rows.length, updated, skipped_missing_file: skippedMissing, skipped_no_usage_data: skippedNoUsage });
+  });
+
   app.post('/api/admin/clear-demo', (_req, res) => {
     clearAllData();
     localSync.scanNow();
     broadcastEvent('session_updated', { cleared: true, counts: getSessionCounts() });
     res.json({ ok: true, counts: getSessionCounts() });
+  });
+
+  // --- Data Health Diagnostics ---
+  app.get('/api/health/diagnostics', (_req, res) => {
+    res.json(getHealthDiagnostics());
+  });
+
+  app.post('/api/health/cleanup', (req, res) => {
+    const category = str(req.body?.category, 60) as HealthCategory;
+    const targetId = str(req.body?.target_id, 500);
+    if (!category || !targetId) {
+      res.status(400).json({ error: 'category and target_id are required.' });
+      return;
+    }
+    const result = cleanupHealthFinding(category, targetId);
+    if (result.ok) {
+      broadcastEvent('session_updated', { counts: getSessionCounts() });
+    }
+    res.json(result);
+  });
+
+  // --- Usage Analytics ---
+  app.get('/api/usage/summary', (_req, res) => {
+    res.json(getUsageSummary());
   });
 
   // --- Vite Middleware (dev) or Static Dist (prod) ---

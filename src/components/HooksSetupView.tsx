@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bell, Copy, Play, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { Bell, Copy, DollarSign, Play, RefreshCw, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { api } from '../api.ts';
 import type {
   HookEventType,
@@ -221,6 +221,16 @@ export function HooksSetupView({
     onNotify('Demo workspace restored', 'SQLite database re-seeded with initial PRD sessions.', 'info');
   };
 
+  const handleBackfillUsage = async () => {
+    const res = await api.backfillUsage();
+    onDataChanged();
+    onNotify(
+      'Usage backfill complete',
+      `${res.updated} session(s) updated, ${res.skipped_no_usage_data} had no cost checkpoint yet, ${res.skipped_missing_file} had a missing transcript.`,
+      'success'
+    );
+  };
+
   const handleClearDemo = async () => {
     await api.clearDemo();
     loadSyncStatus();
@@ -260,6 +270,15 @@ export function HooksSetupView({
           >
             <Bell className="w-3.5 h-3.5" />
             <span>{notificationsEnabled ? 'Alerts enabled' : 'Enable alerts'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleBackfillUsage}
+            title="Re-parse transcripts to fill in cost/token/line data for sessions synced before usage tracking existed"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-white/[0.1] bg-[#161c28] text-slate-300 hover:text-white transition-colors whitespace-nowrap"
+          >
+            <DollarSign className="w-3.5 h-3.5" />
+            <span>Backfill usage</span>
           </button>
           <button
             type="button"

@@ -1,26 +1,163 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  Bot,
   Check,
   Copy,
   ExternalLink,
   GitBranch,
   GitCommitHorizontal,
+  Plug,
   Plus,
+  RefreshCw,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../api.ts';
-import type { SessionDetail, SessionStatus } from '../types.ts';
+import type { SessionDelegation, SessionDetail, SessionStatus, ToolInventoryItem } from '../types.ts';
 import {
   buildVsCodeHref,
   CHANGE_TYPE_LABELS,
   copyText,
   FILE_TYPE_LABELS,
+  formatCost,
+  formatDurationMs,
+  formatRelativeTime,
   formatTimestamp,
+  formatTokens,
   STATUS_META,
 } from '../utils.ts';
-import { SessionStatusTag, SurfaceIndicator } from './StatusLabel.tsx';
+import { GitStatusTag, OutcomeTag, SessionStatusTag, SurfaceIndicator } from './StatusLabel.tsx';
+
+const TOOL_INVENTORY_META: Record<ToolInventoryItem['kind'], { label: string; icon: typeof Bot }> = {
+  agent: { label: 'Agents', icon: Bot },
+  skill: { label: 'Skills', icon: Sparkles },
+  mcp_tool: { label: 'MCP tools', icon: Plug },
+};
+
+// Fixed, already-used-in-this-app color order (matches STATUS_META/OUTCOME_META
+// hues). Assigned by first-seen subagent_type per session so colors stay stable
+// within a timeline; a 6th+ distinct type folds into the "other" slate bucket
+// rather than cycling — text labels are always shown alongside, so color is a
+// secondary encoding here, never the sole identifier.
+const SUBAGENT_BUCKETS = [
+  { text: 'text-sky-300', bg: 'bg-sky-400/70' },
+  { text: 'text-amber-300', bg: 'bg-amber-400/70' },
+  { text: 'text-emerald-300', bg: 'bg-emerald-400/70' },
+  { text: 'text-violet-300', bg: 'bg-violet-400/70' },
+  { text: 'text-rose-300', bg: 'bg-rose-400/70' },
+];
+const SUBAGENT_OTHER = { text: 'text-slate-300', bg: 'bg-slate-400/70' };
+
+function assignSubagentColors(types: string[]): Map<string, { text: string; bg: string }> {
+  const order = Array.from(new Set(types));
+  const map = new Map<string, { text: string; bg: string }>();
+  order.forEach((type, i) => map.set(type, SUBAGENT_BUCKETS[i] ?? SUBAGENT_OTHER));
+  return map;
+}
+
+function DelegationTimeline({ delegations, session }: { delegations: SessionDelegation[]; session: SessionDetail }) {
+  const span = useMemo(() => {
+    const start = new Date(session.created_at).getTime();
+    const end = Math.max(
+      new Date(session.updated_at).getTime(),
+      ...delegations.map((d) => new Date(d.dispatched_at).getTime() + (d.duration_ms ?? 0))
+    );
+    return { start, totalMs: Math.max(1, end - start) };
+  }, [delegations, session.created_at, session.updated_at]);
+
+  const colorByType = useMemo(
+    () => assignSubagentColors(delegations.map((d) => d.subagent_type)),
+    [delegations]
+  );
+
+  if (delegations.length === 0) return null;
+
+  return (
+    <section className="space-y-2.5 pt-2 border-t border-white/[0.06]">
+      <h3 className="text-xs font-semibold text-slate-200">Agent delegations ({delegations.length})</h3>
+      <div className="space-y-2">
+        {delegations.map((d) => {
+          const offsetMs = Math.max(0, new Date(d.dispatched_at).getTime() - span.start);
+          const leftPct = Math.min(98, (offsetMs / span.totalMs) * 100);
+          const widthPct = d.duration_ms ? Math.max(1, Math.min(100 - leftPct, (d.duration_ms / span.totalMs) * 100)) : 0.6;
+          const color = colorByType.get(d.subagent_type) ?? SUBAGENT_OTHER;
+          return (
+            <div key={d.tool_use_id} className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="truncate">
+                  <span className={`font-mono font-medium ${color.text}`}>{d.subagent_type}</span>
+                  {d.description && <span className="text-slate-400"> · {d.description}</span>}
+                </span>
+                <span className="shrink-0 font-mono text-[11px] text-slate-500 tabular-nums">
+                  {d.duration_ms ? formatDurationMs(d.duration_ms) : '—'}
+                  {d.subagent_tokens ? ` · ${formatTokens(d.subagent_tokens)} tok` : ''}
+                </span>
+              </div>
+              <div className="relative h-2.5 rounded-full bg-white/[0.05]">
+                <div
+                  className={`absolute top-0 h-2.5 rounded-full ${color.bg}`}
+                  style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                  title={`${d.subagent_type}: dispatched ${formatTimestamp(d.dispatched_at)}`}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function ToolInventoryList({ inventory }: { inventory: ToolInventoryItem[] }) {
+  if (inventory.length === 0) return null;
+  const groups = (['agent', 'skill', 'mcp_tool'] as const)
+    .map((kind) => ({ kind, items: inventory.filter((i) => i.kind === kind) }))
+    .filter((g) => g.items.length > 0);
+
+  return (
+    <section className="space-y-3 pt-2 border-t border-white/[0.06]">
+      <h3 className="text-xs font-semibold text-slate-200">Skill / agent / MCP inventory</h3>
+      <div className="space-y-3">
+        {groups.map(({ kind, items }) => {
+          const meta = TOOL_INVENTORY_META[kind];
+          const Icon = meta.icon;
+          const usedCount = items.filter((i) => i.used_count > 0).length;
+          return (
+            <div key={kind}>
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-500 mb-1.5">
+                <Icon className="w-3 h-3" />
+                <span>
+                  {meta.label} ({usedCount}/{items.length} used)
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {items.map((item) => {
+                  const used = item.used_count > 0;
+                  return (
+                    <span
+                      key={item.name}
+                      title={used && item.last_used_at ? `Last used ${formatRelativeTime(item.last_used_at)}` : 'Available, not used'}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono border ${
+                        used
+                          ? 'text-emerald-200 bg-emerald-400/10 border-emerald-400/25'
+                          : 'text-slate-500 bg-white/[0.03] border-white/[0.08]'
+                      }`}
+                    >
+                      {item.name}
+                      {used && item.used_count > 1 && <span className="text-slate-400">×{item.used_count}</span>}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
 
 interface SessionDrawerProps {
   sessionId: string | null;
@@ -79,6 +216,15 @@ export function SessionDrawer({
       active = false;
     };
   }, [sessionId, refreshKey, onNotify]);
+
+  // Lazily refresh git/PR status when opening a session whose branch hasn't
+  // been checked recently — never polled, only triggered by actually looking.
+  useEffect(() => {
+    if (!detail?.git_branch) return;
+    const checkedAt = detail.git_status_checked_at ? new Date(detail.git_status_checked_at).getTime() : 0;
+    if (Date.now() - checkedAt < 10 * 60 * 1000) return;
+    api.refreshGitStatus(detail.id).then((updated) => setDetail(updated)).catch(() => {});
+  }, [detail?.id, detail?.git_branch]);
 
   useEffect(() => {
     if (!sessionId) return;
@@ -263,6 +409,7 @@ export function SessionDrawer({
                 <div className="flex items-center gap-2.5">
                   <span className="text-xs text-slate-400">Status</span>
                   <SessionStatusTag status={detail.status} />
+                  <OutcomeTag session={detail} />
                 </div>
                 <select
                   value={detail.status}
@@ -277,6 +424,16 @@ export function SessionDrawer({
                   ))}
                 </select>
               </div>
+
+              {detail.cost_usd !== null && (
+                <div className="flex items-center gap-3 text-xs text-slate-400 font-mono">
+                  <span>{formatCost(detail.cost_usd)}</span>
+                  <span className="text-slate-600">·</span>
+                  <span>{formatDurationMs(detail.api_duration_ms)} API time</span>
+                  <span className="text-slate-600">·</span>
+                  <span>{formatTokens((detail.input_tokens ?? 0) + (detail.output_tokens ?? 0))} tokens</span>
+                </div>
+              )}
 
               {/* Objective & Summary */}
               <section className="space-y-3">
@@ -311,6 +468,30 @@ export function SessionDrawer({
                           {detail.git_commit}
                         </span>
                       )}
+                      <GitStatusTag session={detail} />
+                      {detail.pr_url && (
+                        <a
+                          href={detail.pr_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[#9c91f9] hover:text-white transition-colors"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          PR
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const updated = await api.refreshGitStatus(detail.id);
+                          setDetail(updated);
+                          onNotify('Git status refreshed', undefined, 'info');
+                        }}
+                        className="text-slate-500 hover:text-slate-200 transition-colors"
+                        title="Refresh git/PR status"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                      </button>
                     </div>
                     {detail.git_diff_preview && (
                       <button
@@ -486,6 +667,9 @@ export function SessionDrawer({
                   </button>
                 </form>
               </section>
+
+              <DelegationTimeline delegations={detail.delegations} session={detail} />
+              <ToolInventoryList inventory={detail.tool_inventory} />
 
               {/* Transcript Preview */}
               {detail.transcript_text && (

@@ -8,8 +8,8 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import type { ProjectSummary, SessionCounts, SessionListItem, SessionStatus } from '../types.ts';
-import { formatRelativeTime } from '../utils.ts';
-import { SessionStatusTag, SurfaceIndicator } from './StatusLabel.tsx';
+import { formatCost, formatDurationMs, formatRelativeTime } from '../utils.ts';
+import { GitStatusTag, OutcomeTag, SessionStatusTag, SurfaceIndicator } from './StatusLabel.tsx';
 
 interface OverviewViewProps {
   sessions: SessionListItem[];
@@ -39,6 +39,8 @@ const STATUS_TABS: Array<{ id: string; label: string }> = [
   { id: 'idle_stopped', label: 'Idle' },
   { id: 'error', label: 'Errors' },
   { id: 'completed', label: 'Completed' },
+  { id: 'done_with_followups', label: 'Needs follow-up' },
+  { id: 'abandoned', label: 'Abandoned' },
 ];
 
 export function OverviewView({
@@ -238,6 +240,7 @@ export function OverviewView({
                 <th className="py-3 px-3 whitespace-nowrap">Surface</th>
                 <th className="py-3 px-3 whitespace-nowrap">Status</th>
                 <th className="py-3 px-3 whitespace-nowrap hidden md:table-cell">Branch</th>
+                <th className="py-3 px-3 whitespace-nowrap text-right hidden xl:table-cell">Cost</th>
                 <th className="py-3 px-3 whitespace-nowrap text-right hidden lg:table-cell">Artifacts</th>
                 <th className="py-3 px-3 whitespace-nowrap text-right">Updated</th>
                 <th className="py-3 pl-3 pr-5 whitespace-nowrap text-right">Actions</th>
@@ -247,14 +250,14 @@ export function OverviewView({
               {loading && sessions.length === 0 ? (
                 Array.from({ length: 5 }).map((_, i) => (
                   <tr key={i} className="h-[60px]">
-                    <td colSpan={7} className="px-5 py-3">
+                    <td colSpan={8} className="px-5 py-3">
                       <div className="h-4 w-2/3 rounded bg-white/[0.05] animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : sessions.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-6 py-14 text-center">
+                  <td colSpan={8} className="px-6 py-14 text-center">
                     <div className="text-sm font-medium text-slate-200">
                       {hasFilters ? 'No matching sessions found' : 'No Claude Code sessions indexed yet'}
                     </div>
@@ -315,18 +318,31 @@ export function OverviewView({
                     </td>
 
                     <td className="py-3.5 px-3 whitespace-nowrap">
-                      <SessionStatusTag status={session.status as SessionStatus} />
+                      <div className="flex items-center gap-1.5">
+                        <SessionStatusTag status={session.status as SessionStatus} />
+                        <OutcomeTag session={session} />
+                      </div>
                     </td>
 
                     <td className="py-3.5 px-3 whitespace-nowrap hidden md:table-cell">
                       {session.git_branch ? (
-                        <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 max-w-[160px] truncate">
-                          <GitBranch className="w-3 h-3 shrink-0 text-slate-500" />
-                          <span className="truncate">{session.git_branch}</span>
-                        </span>
+                        <div className="flex flex-col gap-0.5">
+                          <span className="inline-flex items-center gap-1 font-mono text-xs text-slate-400 max-w-[160px] truncate">
+                            <GitBranch className="w-3 h-3 shrink-0 text-slate-500" />
+                            <span className="truncate">{session.git_branch}</span>
+                          </span>
+                          <GitStatusTag session={session} />
+                        </div>
                       ) : (
                         <span className="text-xs text-slate-600">—</span>
                       )}
+                    </td>
+
+                    <td className="py-3.5 px-3 whitespace-nowrap text-right hidden xl:table-cell">
+                      <div className="text-xs font-mono tabular-nums text-slate-400">
+                        {formatCost(session.cost_usd)}
+                      </div>
+                      <div className="text-[11px] text-slate-600">{formatDurationMs(session.api_duration_ms)}</div>
                     </td>
 
                     <td className="py-3.5 px-3 whitespace-nowrap text-right hidden lg:table-cell">

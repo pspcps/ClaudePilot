@@ -100,4 +100,46 @@ CREATE TABLE IF NOT EXISTS sync_state (
   session_id  TEXT,
   updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- 9. Per-model token/cost breakdown (from cost-state checkpoints)
+CREATE TABLE IF NOT EXISTS session_model_usage (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  model_name    TEXT NOT NULL,
+  input_tokens  INTEGER DEFAULT 0,
+  output_tokens INTEGER DEFAULT 0,
+  cost_usd      REAL DEFAULT 0,
+  UNIQUE(session_id, model_name)
+);
+
+-- 10. Agent/subagent delegation dispatches, joined to their completion usage echo
+CREATE TABLE IF NOT EXISTS session_delegations (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id       TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  tool_use_id      TEXT NOT NULL,
+  subagent_type    TEXT NOT NULL,
+  description      TEXT DEFAULT '',
+  dispatched_at    DATETIME NOT NULL,
+  duration_ms      INTEGER,
+  subagent_tokens  INTEGER,
+  tool_uses_count  INTEGER,
+  UNIQUE(session_id, tool_use_id)
+);
+
+-- 11. Skill/Agent/MCP tool inventory: available vs. actually used, per session
+CREATE TABLE IF NOT EXISTS session_tool_inventory (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind          TEXT NOT NULL CHECK (kind IN ('agent','skill','mcp_tool')),
+  name          TEXT NOT NULL,
+  available     INTEGER DEFAULT 0,
+  used_count    INTEGER DEFAULT 0,
+  first_used_at DATETIME,
+  last_used_at  DATETIME,
+  UNIQUE(session_id, kind, name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_model_usage_sid ON session_model_usage(session_id);
+CREATE INDEX IF NOT EXISTS idx_session_delegations_sid ON session_delegations(session_id, dispatched_at);
+CREATE INDEX IF NOT EXISTS idx_session_tool_inventory_sid ON session_tool_inventory(session_id, kind);
 `;

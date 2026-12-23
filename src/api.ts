@@ -1,6 +1,8 @@
 import type {
   ContextBuildResponse,
   DuplicateMatch,
+  HealthCategory,
+  HealthDiagnostics,
   HookEventResponse,
   HookEventType,
   LocalSyncStatus,
@@ -17,6 +19,7 @@ import type {
   SessionListItem,
   SessionStatus,
   SessionSurface,
+  UsageSummary,
 } from './types.ts';
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -241,5 +244,36 @@ export const api = {
 
   clearDemo() {
     return request<{ ok: boolean }>('/api/admin/clear-demo', { method: 'POST' });
+  },
+
+  backfillUsage() {
+    return request<{
+      ok: boolean;
+      total_candidates: number;
+      updated: number;
+      skipped_missing_file: number;
+      skipped_no_usage_data: number;
+    }>('/api/admin/backfill-usage', { method: 'POST' });
+  },
+
+  getHealthDiagnostics() {
+    return request<HealthDiagnostics>('/api/health/diagnostics');
+  },
+
+  cleanupHealthFinding(category: HealthCategory, targetId: string) {
+    return request<{ ok: boolean; rows_affected: number; message: string }>('/api/health/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ category, target_id: targetId }),
+    });
+  },
+
+  getUsageSummary() {
+    return request<UsageSummary>('/api/usage/summary');
+  },
+
+  refreshGitStatus(sessionId: string) {
+    return request<SessionDetail>(`/api/sessions/${encodeURIComponent(sessionId)}/git-status/refresh`, {
+      method: 'POST',
+    });
   },
 };

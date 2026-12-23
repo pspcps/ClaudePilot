@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createProject, createSession, db, reindexSessionFts } from './db.ts';
+import { createProject, createSession, db, reindexSessionFts, upsertDelegations, upsertModelUsage, upsertToolInventory } from './db.ts';
 import { classifyFileType, parseJsonlTranscript } from './jsonlParser.ts';
 import type { LocalSyncStatus, SessionSurface } from '../src/types.ts';
 
@@ -97,14 +97,14 @@ function findOrCreateProject(name: string, rootPath: string): string {
   return created.id;
 }
 
-function readByteRange(filePath: string, startOffset: number, endOffset: number): string {
+function readByteRange(filePath: string, startOffset: number, endOffset: number): Buffer {
   const length = endOffset - startOffset;
-  if (length <= 0) return '';
+  if (length <= 0) return Buffer.alloc(0);
   const fd = fs.openSync(filePath, 'r');
   try {
     const buffer = Buffer.allocUnsafe(length);
     const bytesRead = fs.readSync(fd, buffer, 0, length, startOffset);
-    return buffer.subarray(0, bytesRead).toString('utf8');
+    return buffer.subarray(0, bytesRead);
   } finally {
     fs.closeSync(fd);
   }
@@ -266,23 +266,29 @@ export class ClaudeLocalSync {
         const cursor = getCursor.get(filePath) as SyncCursor | undefined;
         const mtimeMs = Math.floor(stat.mtimeMs);
 
-        // Unchanged file — skip completely (near-zero CPU)
-        if (cursor && cursor.byte_offset === stat.size && cursor.mtime_ms === mtimeMs) {
+        // Unchanged file — skip completely (near-zero CPU). byte_offset is the only
+        // reliable signal; mtime alone can change from metadata-only touches
+        // (Spotlight, iCloud, Time Machine) without any new transcript content.
+        if (cursor && cursor.byte_offset === stat.size) {
           continue;
         }
 
         // File rotated/truncated — reset offset
         const startOffset = cursor && stat.size > cursor.byte_offset ? cursor.byte_offset : 0;
 
-        // Avoid reading trailing partial UTF-8/JSON line by only advancing to last newline
+        // Avoid reading trailing partial UTF-8/JSON line by only advancing to last newline.
+        // Newline-search happens on the raw byte buffer, before any UTF-8 decoding, so the
+        // resulting byte offset is always exact — decoding a chunk that starts mid-character
+        // (e.g. from the maxInitialRead cap below) can otherwise silently shift byte counts
+        // via replacement characters, permanently desyncing the cursor from the real file size.
         const maxInitialRead = 2 * 1024 * 1024; // 2MB cap per incremental pass
         const effectiveStart =
           startOffset === 0 && stat.size > maxInitialRead ? stat.size - maxInitialRead : startOffset;
-        const rawDelta = readByteRange(filePath, effectiveStart, stat.size);
-        const lastNewline = rawDelta.lastIndexOf('\n');
-        const completeChunk = lastNewline === -1 ? rawDelta : rawDelta.slice(0, lastNewline + 1);
-        const nextOffset =
-          lastNewline === -1 ? effectiveStart : effectiveStart + Buffer.byteLength(completeChunk, 'utf8');
+        const rawBuffer = readByteRange(filePath, effectiveStart, stat.size);
+        const lastNewlineIdx = rawBuffer.lastIndexOf(0x0a);
+        const completeChunk =
+          lastNewlineIdx === -1 ? rawBuffer.toString('utf8') : rawBuffer.subarray(0, lastNewlineIdx + 1).toString('utf8');
+        const nextOffset = lastNewlineIdx === -1 ? effectiveStart : effectiveStart + lastNewlineIdx + 1;
 
         if (!completeChunk.trim()) continue;
 
@@ -311,10 +317,15 @@ export class ClaudeLocalSync {
             transcript_path: filePath,
             transcript_text: parsed.transcript_text,
             git_branch: parsed.git_branch,
+            usage: parsed.usage,
             files: parsed.files,
             decisions: parsed.decisions,
             tasks: parsed.tasks,
           });
+
+          upsertModelUsage(session.id, parsed.modelBreakdown);
+          upsertDelegations(session.id, parsed.delegations);
+          upsertToolInventory(session.id, parsed.toolInventory);
 
           upsertCursor.run(filePath, nextOffset, mtimeMs, session.id, now);
           updatedSessions.push(session.id);
@@ -335,9 +346,24 @@ export class ClaudeLocalSync {
             const nextSummary = parsed.summary || existing.summary;
             db.prepare(
               `UPDATE sessions
-               SET transcript_text = ?, summary = ?, last_event_at = ?, updated_at = ?
+               SET transcript_text = ?, summary = ?, last_event_at = ?, updated_at = ?,
+                   cost_usd = COALESCE(?, cost_usd), input_tokens = COALESCE(?, input_tokens),
+                   output_tokens = COALESCE(?, output_tokens), lines_added = COALESCE(?, lines_added),
+                   lines_removed = COALESCE(?, lines_removed), api_duration_ms = COALESCE(?, api_duration_ms)
                WHERE id = ?`
-            ).run(combinedTranscript, nextSummary, now, now, sid);
+            ).run(
+              combinedTranscript,
+              nextSummary,
+              now,
+              now,
+              parsed.usage?.cost_usd ?? null,
+              parsed.usage?.input_tokens ?? null,
+              parsed.usage?.output_tokens ?? null,
+              parsed.usage?.lines_added ?? null,
+              parsed.usage?.lines_removed ?? null,
+              parsed.usage?.api_duration_ms ?? null,
+              sid
+            );
 
             const hasFile = db.prepare('SELECT id FROM session_files WHERE session_id = ? AND file_path = ?');
             const addFile = db.prepare(
@@ -382,6 +408,10 @@ export class ClaudeLocalSync {
                 addTask.run(sid, existing.project_id, t.description, now);
               }
             }
+
+            upsertModelUsage(sid, parsed.modelBreakdown);
+            upsertDelegations(sid, parsed.delegations);
+            upsertToolInventory(sid, parsed.toolInventory);
 
             reindexSessionFts(sid);
             upsertCursor.run(filePath, nextOffset, mtimeMs, sid, now);

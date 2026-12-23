@@ -10,6 +10,10 @@ export type SessionStatus =
   | 'completed'
   | 'error';
 
+export type SessionOutcome = 'active' | 'error' | 'done_clean' | 'done_with_followups' | 'abandoned';
+
+export type PrState = 'open' | 'closed' | 'merged' | 'none';
+
 export type FileType = 'source' | 'docs' | 'database' | 'config';
 
 export type FileChangeType = 'created' | 'modified' | 'analyzed';
@@ -37,6 +41,9 @@ export interface ProjectSummary {
   file_count: number;
   decision_count: number;
   open_task_count: number;
+  total_cost_usd: number;
+  total_lines_added: number;
+  total_lines_removed: number;
   key_decisions: Array<{
     id: number;
     session_id: string;
@@ -66,6 +73,20 @@ export interface SessionListItem {
   decision_count: number;
   file_count: number;
   open_task_count: number;
+  outcome: SessionOutcome;
+  cost_usd: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  lines_added: number | null;
+  lines_removed: number | null;
+  api_duration_ms: number | null;
+  git_ahead: number | null;
+  git_behind: number | null;
+  git_merged: number | null;
+  pr_number: number | null;
+  pr_state: PrState | null;
+  pr_url: string | null;
+  git_status_checked_at: string | null;
 }
 
 export interface SessionCounts {
@@ -128,6 +149,8 @@ export interface SessionDetail extends SessionListItem {
   tasks: PendingTask[];
   events: SessionEvent[];
   resume_command: string;
+  delegations: SessionDelegation[];
+  tool_inventory: ToolInventoryItem[];
 }
 
 export interface ProjectMemory {
@@ -216,6 +239,8 @@ export type NavView =
   | 'files'
   | 'context'
   | 'followups'
+  | 'usage'
+  | 'health'
   | 'hooks';
 
 export interface LocalSyncStatus {
@@ -227,6 +252,72 @@ export interface LocalSyncStatus {
   last_scan_at: string | null;
   last_error: string | null;
   server_port: number;
+}
+
+export interface UsageSummary {
+  total_cost_usd: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_lines_added: number;
+  total_lines_removed: number;
+  by_project: Array<{
+    project_id: string | null;
+    project_name: string | null;
+    cost_usd: number;
+    lines_added: number;
+    lines_removed: number;
+    session_count: number;
+  }>;
+  by_day: Array<{ day: string; cost_usd: number }>;
+  by_model: Array<{ model_name: string; input_tokens: number; output_tokens: number; cost_usd: number }>;
+  by_hour: Array<{ hour: string; session_count: number }>;
+}
+
+export interface SessionDelegation {
+  id: number;
+  session_id: string;
+  tool_use_id: string;
+  subagent_type: string;
+  description: string;
+  dispatched_at: string;
+  duration_ms: number | null;
+  subagent_tokens: number | null;
+  tool_uses_count: number | null;
+}
+
+export type ToolInventoryKind = 'agent' | 'skill' | 'mcp_tool';
+
+export interface ToolInventoryItem {
+  id: number;
+  session_id: string;
+  kind: ToolInventoryKind;
+  name: string;
+  available: number;
+  used_count: number;
+  first_used_at: string | null;
+  last_used_at: string | null;
+}
+
+export type HealthCategory =
+  | 'duplicate_session_files'
+  | 'duplicate_pending_tasks'
+  | 'duplicate_session_decisions'
+  | 'orphaned_session'
+  | 'empty_project'
+  | 'desynced_cursor';
+
+export interface HealthFinding {
+  category: HealthCategory;
+  target_id: string;
+  label: string;
+  detail: string;
+  extra_row_count: number;
+}
+
+export interface HealthDiagnostics {
+  checked_at: string;
+  findings: HealthFinding[];
+  total_extra_rows: number;
 }
 
 export interface ToastItem {
